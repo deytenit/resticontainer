@@ -1,12 +1,14 @@
-name: Publish Docker Image
+name: Build, Test, and Publish Docker Image
 'on':
   push:
     tags:
-    - v*.*.*
+      - v*.*.*
+  schedule:
+    - cron: '0 4 * * 1'
   workflow_dispatch:
     inputs:
       restic_version:
-        description: Restic Version (e.g., 0.16.4)
+        description: Upstream restic/restic version (e.g., 0.20.0, or latest)
         required: true
         default: latest
 env:
@@ -19,50 +21,93 @@ jobs:
       contents: read
       packages: write
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v4
-    - name: Determine Version Tags
-      id: version
-      run: "if [ \"${{ github.event_name }}\" = \"workflow_dispatch\" ]; then\n  VERSION=\"\
-        ${{ github.event.inputs.restic_version }}\"\nelse\n  # Strip 'v' prefix from\
-        \ tag\n  VERSION=\"${GITHUB_REF#refs/tags/v}\"\nfi\necho \"RESTIC_VERSION=$VERSION\"\
-        \ >> $GITHUB_OUTPUT\necho \"IMAGE_TAG=$VERSION\" >> $GITHUB_OUTPUT\n"
-    - name: Set up QEMU
-      run: test -r /proc/sys/fs/binfmt_misc/qemu-aarch64
-    - name: Set up Docker Buildx
-      run: 'docker buildx version
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-        docker buildx create --name apex-ci --driver docker-container --use
+      - name: Resolve upstream Restic version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.event.inputs.restic_version }}" != "latest" ]; then
+            RESTIC_VERSION="${{ github.event.inputs.restic_version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RESTIC_VERSION="${GITHUB_REF#refs/tags/v}"
+          else
+            RESTIC_VERSION="$(curl -fsSL https://api.github.com/repos/restic/restic/releases/latest | python3 -c 'import json,sys; v=json.load(sys.stdin)["tag_name"].lstrip("v"); assert v; print(v)')"
+          fi
+          echo "RESTIC_VERSION=$RESTIC_VERSION" >> "$GITHUB_OUTPUT"
+          echo "IMAGE_TAG=$RESTIC_VERSION" >> "$GITHUB_OUTPUT"
 
-        docker buildx inspect --bootstrap'
-    - name: Log in to the Container registry
-      run: python3 .gitea/scripts/docker.py login
-      env:
-        REGISTRY: ${{ env.REGISTRY }}
-        REGISTRY_USER: ${{ github.repository_owner }}
-        REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
-    - name: Extract metadata (tags, labels) for Docker
-      id: meta
-      run: python3 .gitea/scripts/docker.py metadata
-      env:
-        IMAGES: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-        TAG_RULES: 'type=raw,value=${{ steps.version.outputs.IMAGE_TAG }}
+      - name: Log in to the Container registry
+        run: python3 .gitea/scripts/docker.py login
+        env:
+          REGISTRY: ${{ env.REGISTRY }}
+          REGISTRY_USER: ${{ github.repository_owner }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN || gitea.token }}
 
-          type=raw,value=latest
+      - name: Check if image already exists
+        id: exists
+        if: github.event_name == 'schedule'
+        run: python3 .gitea/scripts/docker.py exists
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.IMAGE_TAG }}
 
-          '
-        SOURCE_SHA: ${{ github.sha }}
-    - name: Build and push Docker image
-      run: python3 .gitea/scripts/docker.py build
-      env:
-        TAGS: ${{ steps.meta.outputs.tags }}
-        LABELS: ${{ steps.meta.outputs.labels }}
-        BUILD_ARGS: 'RESTIC_VERSION=${{ steps.version.outputs.RESTIC_VERSION }}
+      - name: Decide whether to build
+        id: check
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ steps.exists.outputs.exists }}" = "true" ]; then
+            echo "Image ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.IMAGE_TAG }} already exists; no upstream updates to build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
 
-          '
-        DOCKERFILE: ''
-        PLATFORMS: linux/amd64,linux/arm64
-        PUSH: 'true'
-        CONTEXT: .
-        SOURCE_SHA: ${{ github.sha }}
-        RUN_ID: ${{ github.run_id }}
+      - name: Run Go unit tests
+        if: steps.check.outputs.should_build == 'true'
+        run: docker run --rm -v "$PWD:/app" -w /app golang:1.26 go test -v -race ./...
+
+      - name: Build local image for smoke testing
+        if: steps.check.outputs.should_build == 'true'
+        run: docker build --build-arg "RESTIC_VERSION=${{ steps.version.outputs.RESTIC_VERSION }}" -t resticontainer:smoke .
+
+      - name: Run container smoke tests
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          OUTPUT="$(docker run --rm resticontainer:smoke version)"
+          echo "$OUTPUT"
+          echo "$OUTPUT" | grep -Fq "restic ${{ steps.version.outputs.RESTIC_VERSION }}"
+
+      - name: Set up QEMU
+        if: steps.check.outputs.should_build == 'true'
+        run: test -r /proc/sys/fs/binfmt_misc/qemu-aarch64
+
+      - name: Set up Docker Buildx
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          docker buildx version
+          docker buildx use apex-ci || docker buildx create --name apex-ci --driver docker-container --use
+          docker buildx inspect --bootstrap
+
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        if: steps.check.outputs.should_build == 'true'
+        run: python3 .gitea/scripts/docker.py metadata
+        env:
+          IMAGES: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          TAG_RULES: |
+            type=raw,value=${{ steps.version.outputs.IMAGE_TAG }}
+            type=raw,value=latest
+          SOURCE_SHA: ${{ github.sha }}
+
+      - name: Build and push multi-arch Docker image
+        if: steps.check.outputs.should_build == 'true'
+        run: python3 .gitea/scripts/docker.py build
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          LABELS: ${{ steps.meta.outputs.labels }}
+          BUILD_ARGS: |
+            RESTIC_VERSION=${{ steps.version.outputs.RESTIC_VERSION }}
+          PLATFORMS: linux/amd64,linux/arm64
+          PUSH: 'true'
+          CONTEXT: .
+          SOURCE_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}

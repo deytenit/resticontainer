@@ -17,6 +17,7 @@ def output(name, value):
 
 def metadata(images, rules, sha):
     result = []
+    seen = set()
     for rule in lines(rules):
         fields = dict(part.split('=', 1) for part in rule.split(',') if '=' in part)
         if fields.get('enable', 'true').lower() == 'false':
@@ -30,7 +31,11 @@ def metadata(images, rules, sha):
             raise ValueError('Unsupported metadata rule')
         if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}', tag):
             raise ValueError('Invalid image tag')
-        result.extend(image.lower() + ':' + tag for image in lines(images))
+        for image in lines(images):
+            ref = image.lower() + ':' + tag
+            if ref not in seen:
+                seen.add(ref)
+                result.append(ref)
     return result
 
 
@@ -38,6 +43,18 @@ def main():
     mode = sys.argv[1]
     if mode == 'login':
         subprocess.run(['docker', 'login', os.environ['REGISTRY'], '--username', os.environ['REGISTRY_USER'], '--password-stdin'], input=os.environ['REGISTRY_TOKEN'], text=True, check=True)
+    elif mode == 'exists':
+        image = os.environ['IMAGE'].lower()
+        result = subprocess.run(['docker', 'manifest', 'inspect', image], capture_output=True, text=True)
+        if result.returncode == 0:
+            output('exists', 'true')
+        else:
+            stderr = (result.stderr or '').lower()
+            if 'no such manifest' in stderr or 'manifest unknown' in stderr or 'not found' in stderr:
+                output('exists', 'false')
+            else:
+                sys.stderr.write(result.stderr or result.stdout)
+                raise SystemExit(result.returncode or 1)
     elif mode == 'metadata':
         output('tags', '\n'.join(metadata(os.environ['IMAGES'], os.environ['TAG_RULES'], os.environ['SOURCE_SHA'])))
         output('labels', 'org.opencontainers.image.revision=' + os.environ['SOURCE_SHA'])
